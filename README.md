@@ -46,8 +46,8 @@ recordings ~/Recordings \
   sweep the moment the watch tree changes, with an interval poll (default
   30 s, `--poll`) as fallback; a file is processed only once its size and
   mtime are stable across two scans, so half-synced uploads are left alone.
-- Audio is first converted to 16 kHz mono WAV (the model's native input) with
-  macOS-native `afconvert`. Transcription uses an OpenAI-compatible
+- Both modes send 16 kHz mono WAV to the speech model. Short recordings are
+  converted with macOS `afconvert`. Transcription uses an OpenAI-compatible
   `/audio/transcriptions` endpoint (`--asr-url`/`--asr-model`) or a local
   command whose stdout is transcript and receives WAV path last:
   `--asr-command "mlx-speech asr --model <model-dir> --language en --audio"`.
@@ -82,12 +82,19 @@ recordings ~/Recordings \
   ```
 - `SSL_CERT_FILE`, when set, is CA bundle used to validate TLS endpoints.
   `--api-key` (default `dummy-key`) is sent as Bearer token. `--api-key-file FILE` reads it from a file instead, which must be readable only by its owner (mode 600) and keeps the key out of the process list; the two options exclude each other.
-- In watch mode, a recording longer than 10 minutes (as macOS `afinfo`
-  measures it) stays in place untranscribed, since Cohere transcribes long
-  audio poorly. It is logged once, then ignored until file changes or daemon
-  restarts. Naming it on the command line transcribes it anyway, but only
-  with the daemon stopped, as one instance at a time holds the state
-  directory.
+- Watch mode leaves recordings longer than ten minutes in place. It logs each
+  skip once, then ignores the recording until it changes or the daemon restarts.
+  When a long file is named explicitly, `recordings` instead uses `ffmpeg`
+  (required on `PATH`) to decode consecutive five-minute chunks. Each nonblank
+  chunk is cleaned separately. The resulting transcript covers the whole file,
+  with one source link and checksum, and is published only after all chunks
+  succeed. A failed run retains raw chunk transcripts for retry with the same
+  audio and transcription settings. The original stays in place unless
+  `--archive` is supplied.
+- One instance at a time holds a given state directory. To run a named file
+  without stopping the daemon, set a separate `XDG_STATE_HOME` and use an output
+  directory outside the watch tree. Omit `--archive` to leave the original
+  unchanged.
 - A recording that keeps failing is retried on later sweeps and abandoned after
   5 attempts until file changes or daemon restarts; audio stays put on failure.
 - Empty subdirectories of watch tree (including `.DS_Store`-only ones) are

@@ -20,11 +20,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, FileTimes, OpenOptions, TryLockError};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf, absolute};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -33,10 +33,13 @@ const AUDIO_EXTENSIONS: &[&str] = &[
     "m4a", "mp3", "wav", "aac", "flac", "ogg", "opus", "aiff", "aif",
 ];
 const MAX_ATTEMPTS: usize = 5;
-/// Watch mode leaves a recording longer than this in place untranscribed:
-/// Cohere transcribes long audio too poorly to be worth it. Naming the file
-/// on the command line still transcribes it.
+/// Watch mode skips recordings past this limit. Explicit file mode splits
+/// them before transcription to keep each request within the model's limit.
 const MAX_DURATION: Duration = Duration::from_secs(10 * 60);
+const CHUNK_SECONDS: u32 = 5 * 60;
+const ASR_SAMPLE_RATE: u32 = 16_000;
+const PCM_FRAME_BYTES: u32 = 2; // one signed 16-bit sample per mono frame
+const CHUNK_BYTES: usize = (CHUNK_SECONDS * ASR_SAMPLE_RATE * PCM_FRAME_BYTES) as usize;
 /// How long an empty directory must sit untouched before it is pruned. Long
 /// enough that a recording still uploading from a phone cannot have its date
 /// directory removed underneath it.
@@ -79,7 +82,7 @@ pub struct Options {
     group(ArgGroup::new("transcriber").required(true).args(["asr_url", "asr_command"]))
 )]
 struct Cli {
-    /// Audio file(s) to process, or one directory tree to watch.
+    /// Audio file(s) to process (splitting long recordings), or one directory tree to watch.
     #[arg(value_name = "PATH", num_args = 1..)]
     paths: Vec<PathBuf>,
 
@@ -1200,50 +1203,43 @@ fn blank(text: &str) -> bool {
     text.trim().is_empty()
 }
 
-/// Per-file crash-safe pipeline:
-///
-/// 1. spool raw transcript durably before cleanup;
-/// 2. publish cleaned transcript, headed by the audio's final location and
-///    checksum, durably before touching audio;
-/// 3. optionally move audio to archive, then remove spool.
-///
-/// ponytail: crash exactly between 2 and 3 republishes under `name-2` on next
-/// sweep: visible duplicate, never loss. The first copy's audio link then
-/// names an archive path the audio never reached, which a later recording with
-/// the same stem may take; its checksum still identifies the audio, now
-/// archived as `name-2`. A failed move has the same effect.
-fn process_file(env: &Env, audio: &Path, identity: &Identity) -> Result<()> {
-    let relative = match &env.opts.watch_dir {
-        Some(watch_dir) => audio
-            .strip_prefix(watch_dir)
-            .with_context(|| format!("{} is outside watch tree", audio.display()))?,
-        None => audio,
-    };
-    let spool = env.state_dir.join(spool_name(relative, identity));
+#[derive(Clone, Copy)]
+enum AudioPlan {
+    Whole,
+    Chunked,
+}
 
-    let raw = if spool.is_file() {
-        log_msg(&format!(
-            "reusing spooled transcript for {}",
-            relative.display()
-        ));
-        fs::read_to_string(&spool)
-            .with_context(|| format!("cannot read spool {}", spool.display()))?
-    } else {
-        log_msg(&format!("transcribing {}", relative.display()));
-        let transcript = run_asr(env, audio)?;
-        if blank(&transcript) {
-            bail!("empty transcription for {}", relative.display());
-        }
-        write_file_durable(&spool, &transcript)
-            .with_context(|| format!("cannot publish spool {}", spool.display()))?;
-        transcript
-    };
-
-    log_msg(&format!("cleaning {}", relative.display()));
-    let (reply, cut_short) = run_llm(env, &raw)?;
+impl AudioPlan {
+    fn for_named(audio: &Path) -> Result<Self> {
+        Ok(if too_long(audio)?.is_some() {
+            Self::Chunked
+        } else {
+            Self::Whole
+        })
+    }
+}
+fn spool_transcript(
+    spool: &Path,
+    label: &str,
+    transcribe: impl FnOnce() -> Result<String>,
+) -> Result<String> {
+    if spool.is_file() {
+        log_msg(&format!("reusing spooled transcript for {label}"));
+        return fs::read_to_string(spool)
+            .with_context(|| format!("cannot read spool {}", spool.display()));
+    }
+    log_msg(&format!("transcribing {label}"));
+    let raw = transcribe()?;
+    write_file_durable(spool, &raw)
+        .with_context(|| format!("cannot publish spool {}", spool.display()))?;
+    Ok(raw)
+}
+fn clean_transcript(env: &Env, raw: &str, label: &str) -> Result<String> {
+    log_msg(&format!("cleaning {label}"));
+    let (reply, cut_short) = run_llm(env, raw)?;
     let cleaned = unwrap_cleanup(&reply);
     if blank(cleaned) {
-        bail!("empty cleanup result for {}", relative.display());
+        bail!("empty cleanup result for {label}");
     }
     // A reply cut short, or one that is not a cleanup of the speaker's words,
     // such as a refusal, an answer or a summary, is not published; the raw
@@ -1251,24 +1247,203 @@ fn process_file(env: &Env, audio: &Path, identity: &Identity) -> Result<()> {
     let rejection = if cut_short {
         Some("the model stopped at its length limit".to_owned())
     } else {
-        cleanup_rejection(&raw, cleaned)
+        cleanup_rejection(raw, cleaned)
     };
-    let cleaned = match rejection {
-        None => cleaned.to_owned(),
-        Some(reason) => {
-            log_msg(&format!(
-                "WARN cleanup of {} rejected ({reason}); publishing the raw transcript",
-                relative.display()
-            ));
-            raw.trim().to_owned()
+    if let Some(reason) = rejection {
+        log_msg(&format!(
+            "WARN cleanup of {label} rejected ({reason}); using the raw transcript"
+        ));
+        Ok(raw.trim().to_owned())
+    } else {
+        Ok(cleaned.to_owned())
+    }
+}
+
+fn write_chunk_wav(path: &Path, pcm: &[u8]) -> io::Result<()> {
+    // The caller bounds this below the RIFF size limit and checks frame alignment.
+    let size = pcm.len() as u32;
+    let header = [
+        &b"RIFF"[..],
+        &(36 + size).to_le_bytes(),
+        b"WAVEfmt \x10\0\0\0\x01\0\x01\0", // 16-byte format chunk, PCM, mono
+        &ASR_SAMPLE_RATE.to_le_bytes(),
+        &(ASR_SAMPLE_RATE * PCM_FRAME_BYTES).to_le_bytes(),
+        b"\x02\0\x10\0data", // two-byte frames, 16 bits per sample
+        &size.to_le_bytes(),
+    ]
+    .concat();
+    let mut file = fs::File::create(path)?;
+    file.write_all(&header)?;
+    file.write_all(pcm)
+}
+
+/// Decode once and visit adjacent, non-overlapping stretches of PCM, including
+/// the last partial chunk. Backpressure on the pipe bounds working space to
+/// one WAV plus a matching buffer, regardless of the length of the recording.
+fn visit_chunk_wavs(
+    audio: &Path,
+    state_dir: &Path,
+    mut visit: impl FnMut(usize, &Path) -> Result<()>,
+) -> Result<()> {
+    let scratch =
+        tempfile::tempdir_in(state_dir).context("cannot create chunk scratch directory")?;
+    let wav = scratch.path().join("chunk.wav");
+    // Unlike a stderr pipe, this cannot block decoding if errors accumulate.
+    let mut diagnostics = tempfile::tempfile_in(scratch.path())?;
+    let mut decoder = Command::new("ffmpeg")
+        .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-xerror"])
+        .args(["-protocol_whitelist", "file", "-i"])
+        .arg(audio)
+        .args(["-map", "0:a:0", "-ac", "1", "-ar"])
+        .arg(ASR_SAMPLE_RATE.to_string())
+        .args(["-f", "s16le", "pipe:1"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(diagnostics.try_clone()?))
+        .spawn()
+        .context("cannot run ffmpeg to split long recording")?;
+    let mut stdout = decoder.stdout.take().expect("ffmpeg stdout is piped");
+    let result = (|| -> Result<()> {
+        let mut pcm = Vec::with_capacity(CHUNK_BYTES);
+        for index in 1.. {
+            pcm.clear();
+            (&mut stdout)
+                .take(CHUNK_BYTES as u64)
+                .read_to_end(&mut pcm)?;
+            if pcm.is_empty() {
+                break;
+            }
+            if pcm.len() % PCM_FRAME_BYTES as usize != 0 {
+                bail!("ffmpeg returned an incomplete PCM frame");
+            }
+            write_chunk_wav(&wav, &pcm).context("cannot write chunk WAV")?;
+            visit(index, &wav)?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = decoder.kill();
+    }
+    drop(stdout);
+    let status = decoder.wait().context("cannot wait for ffmpeg");
+    result?;
+    let status = status?;
+    if !status.success() {
+        diagnostics.seek(SeekFrom::Start(0))?;
+        let mut error = Vec::new();
+        diagnostics.take(300).read_to_end(&mut error)?;
+        bail!(
+            "ffmpeg failed on {} ({status}): {}",
+            audio.display(),
+            String::from_utf8_lossy(&error).trim_end()
+        );
+    }
+    Ok(())
+}
+
+fn chunk_spool_dir(env: &Env, checksum: &str) -> PathBuf {
+    let transcriber = match &env.opts.transcriber {
+        Transcriber::AsrHttp { base_url, model } => {
+            json!(["http", base_url, model, env.opts.language])
+        }
+        Transcriber::AsrShell(command_line) => json!(["command", command_line]),
+    };
+    let key = json!([checksum, transcriber]).to_string();
+    let hash = digest::digest(&digest::SHA256, key.as_bytes());
+    let hex: String = hash
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    // Change the version if the decoded frame format or chunk boundaries change.
+    env.state_dir.join(format!("chunks-v1-{hex}"))
+}
+
+fn process_chunks(
+    env: &Env,
+    audio: &Path,
+    identity: &Identity,
+    label: &str,
+    spool: &Path,
+) -> Result<String> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.recursive(true).create(spool)?;
+
+    log_msg(&format!(
+        "splitting {label} into {CHUNK_SECONDS}-second chunks"
+    ));
+    let mut transcript = String::new();
+    let check_identity = || -> Result<()> {
+        if file_identity(audio) != Some(*identity) {
+            bail!("{label} changed while being processed");
+        }
+        Ok(())
+    };
+    visit_chunk_wavs(audio, &env.state_dir, |index, wav| {
+        check_identity()?;
+        let part_label = format!("{label} (chunk {index})");
+        let raw = spool_transcript(&spool.join(format!("{index}.raw.txt")), &part_label, || {
+            let raw = transcribe_wav(env, wav)?;
+            check_identity()?; // Do not cache a chunk from a changing recording.
+            Ok(raw)
+        })?;
+        // A long recording may contain entire stretches with no speech.
+        if !blank(&raw) {
+            let cleaned = clean_transcript(env, &raw, &part_label)?;
+            if !transcript.is_empty() {
+                transcript.push_str("\n\n");
+            }
+            transcript.push_str(cleaned.trim_end());
+        }
+        Ok(())
+    })?;
+    if blank(&transcript) {
+        // A fresh attempt must not reuse an entirely empty transcription.
+        let _ = fs::remove_dir_all(spool);
+        bail!("empty transcription for {label}");
+    }
+    Ok(transcript)
+}
+
+/// Both plans spool raw text before cleanup and publish one complete transcript
+/// before archiving. A crash between publishing and archiving can leave a
+/// visible duplicate on retry, but never loses audio.
+fn process_file(env: &Env, audio: &Path, identity: &Identity, plan: AudioPlan) -> Result<()> {
+    let relative = match &env.opts.watch_dir {
+        Some(watch_dir) => audio
+            .strip_prefix(watch_dir)
+            .with_context(|| format!("{} is outside watch tree", audio.display()))?,
+        None => audio,
+    };
+    let label = relative.to_string_lossy();
+    let checksum = || audio_checksum(audio).with_context(|| format!("cannot checksum {label}"));
+    let (cleaned, spool, before) = match plan {
+        AudioPlan::Whole => {
+            let spool = env.state_dir.join(spool_name(relative, identity));
+            let raw = spool_transcript(&spool, &label, || {
+                let raw = run_asr(env, audio)?;
+                if blank(&raw) {
+                    bail!("empty transcription for {label}");
+                }
+                Ok(raw)
+            })?;
+            (clean_transcript(env, &raw, &label)?, spool, None)
+        }
+        AudioPlan::Chunked => {
+            let before = checksum()?;
+            let spool = chunk_spool_dir(env, &before);
+            let cleaned = process_chunks(env, audio, identity, &label, &spool)?;
+            (cleaned, spool, Some(before))
         }
     };
-    // Checksum before the identity check, so the digest is of the very file
-    // that was transcribed.
-    let checksum =
-        audio_checksum(audio).with_context(|| format!("cannot checksum {}", relative.display()))?;
-    if file_identity(audio) != Some(*identity) {
-        bail!("{} changed while being processed", relative.display());
+
+    let checksum = checksum()?;
+    if file_identity(audio) != Some(*identity) || before.is_some_and(|hash| hash != checksum) {
+        bail!("{label} changed while being processed");
     }
 
     let (transcript, archive) = publish_cleaned(
@@ -1282,7 +1457,12 @@ fn process_file(env: &Env, audio: &Path, identity: &Identity) -> Result<()> {
         &checksum,
         env.home.as_deref(),
     )?;
-    remove_quietly(&spool);
+    match plan {
+        AudioPlan::Whole => remove_quietly(&spool),
+        AudioPlan::Chunked => {
+            let _ = fs::remove_dir_all(&spool);
+        }
+    }
     let transcript = transcript
         .file_name()
         .unwrap_or(transcript.as_os_str())
@@ -1369,7 +1549,7 @@ fn step_file(env: &Env, scan: &BTreeMap<PathBuf, Identity>, verdicts: &mut Verdi
             verdicts.insert(audio.to_owned(), (identity, Verdict::TooLong));
             return;
         }
-        Ok(None) => process_file(env, audio, &identity),
+        Ok(None) => process_file(env, audio, &identity, AudioPlan::Whole),
         Err(error) => Err(error),
     };
     match result {
@@ -1524,7 +1704,9 @@ pub fn run(mut options: Options) -> Result<()> {
             }
             let identity = file_identity(audio)
                 .ok_or_else(|| anyhow!("cannot read audio file {}", audio.display()))?;
-            if let Err(error) = process_file(&env, audio, &identity) {
+            let result = AudioPlan::for_named(audio)
+                .and_then(|plan| process_file(&env, audio, &identity, plan));
+            if let Err(error) = result {
                 failed += 1;
                 log_msg(&format!("ERROR processing {}: {error:#}", audio.display()));
             }
@@ -1930,19 +2112,105 @@ mod tests {
     }
 
     #[test]
-    fn processing_a_named_recording_ignores_the_limit() {
+    fn chunks_cover_decoded_audio_in_order_without_gaps() {
+        let dir = tempfile::tempdir().unwrap();
+        let audio = dir.path().join("source.wav");
+        let pcm: Vec<u8> = (0..CHUNK_BYTES + 40).map(|i| (i % 251) as u8).collect();
+        write_chunk_wav(&audio, &pcm).unwrap();
+
+        let mut next_byte = 0;
+        let mut sizes = Vec::new();
+        visit_chunk_wavs(&audio, dir.path(), |index, wav| {
+            assert_eq!(index, sizes.len() + 1);
+            let bytes = fs::read(wav)?;
+            let samples = &bytes[44..];
+            assert!(samples == &pcm[next_byte..next_byte + samples.len()]);
+            next_byte += samples.len();
+            sizes.push(samples.len());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(sizes, [CHUNK_BYTES, 40]);
+        assert_eq!(next_byte, pcm.len());
+    }
+
+    #[test]
+    fn named_long_recording_retries_chunks_without_partial_publication() {
         if without_audio_tools() {
             return;
         }
+        const FIRST: &str = "The first marker is brass.";
+        const LAST: &str = "The last marker is silver.";
         let dir = tempfile::tempdir().unwrap();
         let mut env = monitor(dir.path());
         env.opts.watch_dir = None;
         let audio = dir.path().join("watch").join("memo.wav");
+        let archive = dir.path().join("memo.wav");
+        let transcript = dir.path().join("memo.txt");
+        let receipt = dir.path().join("submitted-wav-sizes");
+        let asr = dir.path().join("asr.sh");
         write_silence(&audio, MAX_DURATION + Duration::from_secs(1));
+        let checksum = audio_checksum(&audio).unwrap();
+        let identity = file_identity(&audio).unwrap();
+        let plan = AudioPlan::for_named(&audio).unwrap();
+        fs::write(&env.opts.prompt_file, "Clean the transcript.").unwrap();
+        fs::write(
+            &asr,
+            r#"set -eu
+receipt=$1
+wav=$2
+bytes=$(/usr/bin/wc -c < "$wav")
+printf '%s\n' "$((bytes + 0))" >> "$receipt"
+count=$(/usr/bin/wc -l < "$receipt")
+case $((count + 0)) in
+    1) echo 'The first marker is brass.' ;;
+    2) exit 68 ;;
+    3) : ;; # successful transcription with no speech in this chunk
+    4) echo 'The last marker is silver.' ;;
+    *) exit 69 ;;
+esac
+"#,
+        )
+        .unwrap();
+        env.opts.transcriber =
+            Transcriber::AsrShell(format!("/bin/sh {} {}", asr.display(), receipt.display()));
 
-        // The transcriber ran, though its empty transcript then failed the run.
-        assert!(process_file(&env, &audio, &file_identity(&audio).unwrap()).is_err());
-        assert!(dir.path().join("transcribed").is_file());
+        let (url, server) = fake_llm([(FIRST, "stop")]);
+        env.opts.llm_url = url;
+        let error = process_file(&env, &audio, &identity, plan).unwrap_err();
+        assert!(format!("{error:#}").contains("exited 68"));
+        assert_eq!(server.join().unwrap().len(), 1);
+        assert_eq!(audio_checksum(&audio).unwrap(), checksum);
+        assert!(!archive.exists());
+        assert!(!transcript.exists());
+
+        // Resume the first chunk; retry the failed chunk; keep the final short
+        // chunk in order even when the cleanup service truncates its reply.
+        let (url, server) = fake_llm([(FIRST, "stop"), ("The last marker", "length")]);
+        env.opts.llm_url = url;
+        process_file(&env, &audio, &identity, plan).unwrap();
+        let requests = server.join().unwrap();
+        assert!(requests[0].contains(FIRST));
+        assert!(requests[1].contains(LAST));
+        assert_eq!(
+            fs::read_to_string(&receipt).unwrap(),
+            format!(
+                "{full}\n{full}\n{full}\n{tail}\n",
+                full = CHUNK_BYTES + 44,
+                tail = ASR_SAMPLE_RATE * PCM_FRAME_BYTES + 44
+            )
+        );
+        assert!(!audio.exists());
+        assert_eq!(audio_checksum(&archive).unwrap(), checksum);
+        let actual = fs::read_to_string(transcript).unwrap();
+        assert_eq!(
+            actual,
+            format!(
+                "{}{FIRST}\n\n{LAST}\n",
+                provenance_drawer(&archive, &checksum, None)
+            )
+        );
+        assert!(!chunk_spool_dir(&env, &checksum).exists());
     }
 
     /// The body of one HTTP request read from `stream`.
@@ -1968,25 +2236,33 @@ mod tests {
         }
     }
 
-    /// An endpoint answering one chat completion with `content`, finished for
-    /// `finish_reason`; joining the handle returns the request body it received.
-    fn fake_llm(content: &str, finish_reason: &str) -> (String, thread::JoinHandle<String>) {
+    /// An endpoint answering one request per supplied (content, finish reason).
+    /// Joining its handle returns the request bodies in arrival order.
+    fn fake_llm<const N: usize>(
+        replies: [(&str, &str); N],
+    ) -> (String, thread::JoinHandle<Vec<String>>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let body =
+        let bodies = replies.map(|(content, finish_reason)| {
             json!({"choices": [{"message": {"content": content}, "finish_reason": finish_reason}]})
-                .to_string();
+                .to_string()
+        });
         let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let request = read_request_body(&mut stream);
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
-                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            )
-            .unwrap();
-            request
+            bodies
+                .into_iter()
+                .map(|body| {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let request = read_request_body(&mut stream);
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
+                    request
+                })
+                .collect()
         });
         (url, server)
     }
@@ -1997,7 +2273,7 @@ mod tests {
     fn publish_with_reply(said: &str, reply: &str, finish_reason: &str) -> (String, String) {
         let dir = tempfile::tempdir().unwrap();
         let mut env = monitor(dir.path());
-        let (url, server) = fake_llm(reply, finish_reason);
+        let (url, server) = fake_llm([(reply, finish_reason)]);
         env.opts.llm_url = url;
         fs::write(&env.opts.prompt_file, "Clean the transcript.").unwrap();
         let audio = dir.path().join("watch").join("memo.m4a");
@@ -2010,9 +2286,9 @@ mod tests {
         )
         .unwrap();
 
-        process_file(&env, &audio, &identity).unwrap();
+        process_file(&env, &audio, &identity, AudioPlan::Whole).unwrap();
 
-        let request = server.join().unwrap();
+        let request = server.join().unwrap().pop().unwrap();
         (
             request,
             fs::read_to_string(dir.path().join("memo.txt")).unwrap(),

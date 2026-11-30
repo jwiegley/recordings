@@ -17,6 +17,7 @@
           cargoLock.lockFile = ./Cargo.lock;
           strictDeps = true;
           nativeBuildInputs = with pkgs; [ clippy rustfmt ];
+          nativeCheckInputs = [ pkgs.ffmpeg ];
           preBuild = ''
             cargo fmt --all -- --check
             cargo clippy --all-targets --all-features -- -D warnings
@@ -31,7 +32,7 @@
         packages.default = recordings;
         checks.default = recordings;
         devShells.default = pkgs.mkShell {
-          packages = with pkgs; [ cargo clippy rustc rustfmt ];
+          packages = with pkgs; [ cargo clippy ffmpeg rustc rustfmt ];
         };
       });
 }
